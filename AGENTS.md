@@ -85,3 +85,4 @@ the files) — do not relay unverified claims.
 - Client exit code = remote exit code (was flattened to 1). Timeout returns 124.
 - `--put LOCAL REMOTE` / `--get REMOTE LOCAL`: chunked base64 transfer, sha256-verified. Single typed lines >~5KB take minutes; always chunk.
 - Gemini Task VM direct agy login: usage works, cloud project listing denied ("cloud conversations are not enabled for this user") — entitlement is client-bound; Muse relay is the route.
+- File transfer: `ds_transfer.py put|get` via a Google Drive folder shared (writer) with the VM gdrive account; set DS_TRANSFER_FOLDER=<folder ID>. Original bytes, sha256 verified, dirs tar.gz, Drive copy trashed after. 1MB ~25-30s dispatch-bound. gdrive shared-client quota 403 intermittent -> retry loop in transfer. Typed channel ~20 chars/s, never bulk-transfer through it.
