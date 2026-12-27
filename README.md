@@ -30,9 +30,16 @@ This toolkit uses that sanctioned seam:
   session, interactive `--chat` REPL).
 - `ds_daemon.py` — local daemon holding one resumed `agy` CLI session open,
   dispatching commands into the VM via bash mode (`!`). No Gemini model
-  message is ever sent. Dispatch ~12s after a one-time ~90s resume.
+  message is ever sent. Dispatch ~11s after a one-time resume (measured 315-367s live).
 - `ds_remote.py` — client: sync multi-turn tasks, continuous background
-  jobs in the VM (`--bg`/`--poll`/`--wait`), raw VM shell (`--bash`).
+  jobs in the VM (`--bg`/`--poll`/`--wait`), raw VM shell (`--bash`),
+  sha256-verified file transfer over the typed channel (`--put`/`--get`,
+  small files; ~11s per 2000-char chunk).
+- `ds_transfer.py` — original-file transfer via a shared Google Drive
+  folder for anything bulk (dirs as tar.gz, sha256 verified before
+  install/write). Needs `DS_TRANSFER_FOLDER=<shared folder ID>` plus a
+  local Drive CLI and a signed-in `gdrive` CLI in the VM; see its
+  docstring. No folder ID or account is baked into this repo.
 - `ds_web.py` — human web chat UI (IBM Carbon design language, localhost):
   talk to DeepSeek in the VM from a browser, no command lines.
 
@@ -56,6 +63,10 @@ Network-secret proxy; the VM only sees a fake placeholder env var.
 git clone https://github.com/lesterppo/antigravity-vm-access
 cd antigravity-vm-access
 export DS_CONV_TITLE="<substring of your remote conversation title>"
+# or, once you know it, resume the exact conversation with a running
+# environment (most-recent can pick one without an environment, where
+# bash mode refuses until a model message is sent — never send one):
+# export DS_CONV_ID="<conversation id>"
 python3 ds_remote.py --install     # sha256-verified install + probe
 ```
 
@@ -69,6 +80,9 @@ python3 ds_remote.py "task with acceptance criteria"   # sync, multi-turn sessio
 python3 ds_remote.py --bg "long continuous task"       # VM background job
 python3 ds_remote.py --poll <job_id>                   # or --wait <job_id>
 python3 ds_remote.py --bash 'ls -la'                   # raw shell in the VM
+python3 ds_remote.py --put local.bin /tmp/local.bin    # small file -> VM
+python3 ds_remote.py --get /tmp/out.bin ./out.bin      # small file <- VM
+DS_TRANSFER_FOLDER=<id> python3 ds_transfer.py put big.tar.gz /tmp/big.tar.gz
 python3 ds_remote.py --reset "fresh topic"             # clear session memory
 python3 ds_remote.py --model deepseek-v4-pro "..."     # default: deepseek-flash
 python3 ds_remote.py --status | --stop-daemon
@@ -131,6 +145,16 @@ multi-turn session recall; a 3-turn complicated build task in the VM
 unchanged; concurrent clients serialize on the daemon; background jobs
 survive terminal close (`setsid`).
 
+Exit codes mirror the remote command (`--bash`, sync task, `--wait`;
+dispatch timeout = 124, conversation without a running
+environment = 69, returned immediately — set DS_CONV_ID or
+DS_CONV_TITLE to a conversation whose environment is running). Long `--bash` output is fetched in 25-line
+ranges past the TUI collapse limit; blank lines and a final line
+without a trailing newline survive, but output is text through a
+terminal UI — binary/NUL bytes, exact leading whitespace (the TUI adds
+indent artifacts to some lines), and lines wider than the terminal
+(220 cols) will not round-trip; use `--get`/`ds_transfer.py` for files.
+
 Known limits: one active DeepSeek turn at a time (shared session file);
 dispatch needs the `agy` CLI signed in on the dispatching machine; a remote
 environment must already exist (new ones may hit Antigravity's
@@ -140,7 +164,9 @@ the one-time resume again.
 ## Tests
 
 ```bash
-python3 tests/test_ds_agent.py   # mock DeepSeek: probe + tool loop + escape guard
+python3 tests/test_ds_agent.py            # mock DeepSeek: probe + tool loop + escape guard
+python3 tests/test_ds_daemon_wrap.py      # terminal-safe wrapping + extraction
+python3 tests/test_ds_transfer_remote.py  # transfer parsing/quoting/command builders
 ```
 
 MIT licensed. Not affiliated with Google or DeepSeek. Use within both

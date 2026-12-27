@@ -9,7 +9,7 @@ No Gemini model message is sent. Binds localhost only: anyone who can open
 this page can make DeepSeek run shell commands in the VM, so do not expose
 it beyond your own machine without your own auth/reverse-proxy layer.
 """
-import argparse, json, os
+import argparse, hmac, json, os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ds_remote
 
@@ -106,12 +106,19 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # With a token, CORS * is safe (custom header + secret). Without
+        # one, only same-machine origins may read responses; a foreign
+        # Origin POST is rejected in do_POST (CSRF/DNS-rebinding guard:
+        # otherwise any website could drive shell in the VM).
+        origin = self.headers.get("Origin", "")
+        if TOKEN or origin.startswith(("http://127.0.0.1", "http://localhost")):
+            self.send_header("Access-Control-Allow-Origin", origin or "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-DS-Token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
     def _authed(self):
-        return not TOKEN or self.headers.get("X-DS-Token") == TOKEN
+        return not TOKEN or hmac.compare_digest(
+            self.headers.get("X-DS-Token", ""), TOKEN)
 
     def do_OPTIONS(self):
         self.send_response(204); self._cors(); self.end_headers()
@@ -141,14 +148,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        origin = self.headers.get("Origin", "")
+        if not TOKEN and origin and not origin.startswith(
+                ("http://127.0.0.1", "http://localhost")):
+            self._json({"error": "foreign origin without token"}, 403)
+            return
         if not self._authed():
             self._json({"error": "unauthorized"}, 401); return
         if self.path != "/api/chat":
             self._json({"error": "not found"}, 404)
             return
         try:
-            req = json.loads(self.rfile.read(
-                int(self.headers.get("Content-Length", 0))) or b"{}")
+            length = int(self.headers.get("Content-Length", 0))
+            if length > 1_000_000:
+                self._json({"error": "request too large"}, 413)
+                return
+            req = json.loads(self.rfile.read(length) or b"{}")
             msg = (req.get("message") or "").strip()
             if not msg:
                 self._json({"error": "empty message"}, 400)

@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from ds_daemon import wrap_command
+from ds_daemon import extract_output, payload_sentinel, wrap_command
 
 
 def run_wrapped(cmd):
@@ -36,8 +36,27 @@ def test_quotes_and_dollar():
     assert "DSEND_testtok123:0:" in out
 
 
+def test_no_trailing_newline_counted():
+    # awk NR, not wc -l: 30th line without newline must be counted so
+    # chunk fetching does not silently drop it (2026-12-28 deep test).
+    out = run_wrapped("seq 1 29; printf '30-no-newline'")
+    assert "DSEND_testtok123:0:30" in out
+
+
+def test_sentinel_collision_and_extraction():
+    tok = "abcd1234ef56"
+    sentinel, _ = payload_sentinel(tok)
+    assert sentinel not in wrap_command("echo hi", tok)  # echo cannot match
+    buf = (f"chrome\nDSSTART_{tok}\n{sentinel}\nline1\n\n"
+           f"Working on it\nDSPAYLOAD_42\nlast\nDSEND_{tok}:0:5\n")
+    assert extract_output(buf, tok) == \
+        "line1\n\nWorking on it\nDSPAYLOAD_42\nlast"
+
+
 if __name__ == "__main__":
     test_multiline_script()
     test_exit_status_preserved()
     test_quotes_and_dollar()
-    print("3/3 wrap tests pass")
+    test_no_trailing_newline_counted()
+    test_sentinel_collision_and_extraction()
+    print("5/5 wrap tests pass")

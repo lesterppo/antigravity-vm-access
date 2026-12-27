@@ -11,9 +11,12 @@ Usage:
   ds_remote.py --bg "long task"                            # VM background job
   ds_remote.py --poll <job_id> | --wait <job_id>
   ds_remote.py --bash "shell command"                      # raw VM shell
+  ds_remote.py --put LOCAL REMOTE | --get REMOTE LOCAL     # sha256-verified
   ds_remote.py --install | --status | --stop-daemon
+Exit code mirrors the remote command (timeout = 124).
 """
-import argparse, base64, hashlib, json, socket, subprocess, sys, time
+import argparse, base64, hashlib, json, os, re, shlex, socket
+import subprocess, sys, time
 import uuid
 from pathlib import Path
 
@@ -31,22 +34,44 @@ def call(req, timeout=1900):
         if not chunk:
             break
         data += chunk
+    if not data.strip():
+        raise ConnectionError("daemon closed the connection without replying")
     return json.loads(data)
+
+def _warn_conv_mismatch(status):
+    # A running daemon keeps the conversation it resumed with; env vars
+    # set for this client do not retarget it.
+    if os.environ.get("DS_CONV_ID") and not status.get("conv_id_set"):
+        print("[ds_remote] warning: daemon already running without "
+              "DS_CONV_ID; --stop-daemon first to retarget it",
+              file=sys.stderr)
+    if os.environ.get("DS_CONV_TITLE") and not status.get("conv_title_set") \
+            and not status.get("conv_id_set"):
+        print("[ds_remote] warning: daemon already running without "
+              "DS_CONV_TITLE; --stop-daemon first to retarget it",
+              file=sys.stderr)
+    return status
+
 
 def ensure_daemon():
     try:
-        return call({"op": "status"}, timeout=30)
+        return _warn_conv_mismatch(call({"op": "status"}, timeout=30))
     except (OSError, json.JSONDecodeError):
         pass
     log = open(HERE / ".ds_daemon.log", "ab")
-    subprocess.Popen([sys.executable, str(HERE / "ds_daemon.py")],
-                     stdout=log, stderr=log, start_new_session=True, cwd=HERE)
+    proc = subprocess.Popen([sys.executable, str(HERE / "ds_daemon.py")],
+                            stdout=log, stderr=log, start_new_session=True,
+                            cwd=HERE)
     print("[ds_remote] starting daemon (one-time resume, live ~360s)...",
           file=sys.stderr)
     for _ in range(180):  # resume measured 320-367s; 60x5s gave false failure
         time.sleep(5)
+        if proc.poll() is not None:
+            tail = (HERE / ".ds_daemon.log").read_bytes()[-2000:]
+            raise SystemExit("daemon exited during startup:\n"
+                             + tail.decode("utf-8", "replace"))
         try:
-            return call({"op": "status"}, timeout=30)
+            return _warn_conv_mismatch(call({"op": "status"}, timeout=30))
         except (OSError, json.JSONDecodeError):
             continue
     raise SystemExit("daemon did not come up; see .ds_daemon.log")
@@ -60,8 +85,49 @@ def agent_cmd(task, model, reset=False):
     b64 = base64.b64encode(task.encode()).decode()
     rm = "rm -f .ds_session.json; " if reset else ""
     return (f"cd /home/antigravity && {rm}python3 ds_agent.py "
-            f"--session .ds_session.json --model {model} "
+            f"--session .ds_session.json --model {shlex.quote(model)} "
             f"\"$(echo {b64} | base64 -d)\"")
+
+def _exit_code(r):
+    e = r.get("exit")
+    return e if isinstance(e, int) and 0 <= e <= 255 else 1
+
+
+def parse_get_output(out):
+    """Parse `--get` VM output: '<sha256>  <path>' line, then base64.
+
+    Raises ValueError on anything else (e.g. sha256sum error text for a
+    missing remote file) so callers never write garbage locally."""
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    if not lines or not re.fullmatch(r"[0-9a-f]{64}", lines[0].split()[0]):
+        raise ValueError(f"unexpected --get output: {out[:200]!r}")
+    sha = lines[0].split()[0]
+    data = base64.b64decode("".join(lines[1:]), validate=True)
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError("sha256 mismatch in --get payload")
+    return sha, data
+
+
+def _qpath(remote):
+    """Quote a VM path, keeping a leading ~/ expandable."""
+    if remote == "~":
+        return '"$HOME"'
+    if remote.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(remote[2:])
+    return shlex.quote(remote)
+
+
+def _upload_chunks(data, remote):
+    """Chunked base64 upload commands for `remote` (VM path, quoted)."""
+    b64 = base64.b64encode(data).decode()
+    q = _qpath(remote)
+    parent = _qpath(str(Path(remote).parent))
+    cmds = [f"mkdir -p {parent} && echo {b64[:2000]} > {q}.b64"]
+    cmds += [f"echo {b64[i:i+2000]} >> {q}.b64"
+             for i in range(2000, len(b64), 2000)]
+    cmds.append(f"base64 -d {q}.b64 > {q} && rm -f {q}.b64 && sha256sum {q}")
+    return cmds
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -95,49 +161,66 @@ def main():
         cmds += [f"echo {b64[i:i+2000]} >> ds_agent.py.b64"
                  for i in range(2000, len(b64), 2000)]
         cmds.append("base64 -d ds_agent.py.b64 > ds_agent.py && "
-                    "sha256sum ds_agent.py && python3 ds_agent.py --probe")
-        print("local sha256", hashlib.sha256(data).hexdigest(), file=sys.stderr)
+                    "rm -f ds_agent.py.b64 && sha256sum ds_agent.py && "
+                    "python3 ds_agent.py --probe")
+        sha = hashlib.sha256(data).hexdigest()
+        print("local sha256", sha, file=sys.stderr)
         for c in cmds:
             r = bash(c)
-        print(r["out"]); return 0 if r["ok"] else 1
+            if not r["ok"]:
+                print(r["out"]); return _exit_code(r)
+        print(r["out"])
+        if sha not in r["out"]:
+            print("[ds_remote] install sha256 mismatch", file=sys.stderr)
+            return 1
+        return 0
     if a.put:
         local, remote = a.put
         data = Path(local).read_bytes()
-        b64 = base64.b64encode(data).decode()
         sha = hashlib.sha256(data).hexdigest()
-        cmds = [f"echo {b64[:2000]} > {remote}.b64"]
-        cmds += [f"echo {b64[i:i+2000]} >> {remote}.b64"
-                 for i in range(2000, len(b64), 2000)]
-        cmds.append(f"base64 -d {remote}.b64 > {remote} && rm {remote}.b64 && sha256sum {remote}")
-        for c in cmds:
+        for c in _upload_chunks(data, remote):
             r = bash(c)
+            if not r["ok"]:
+                print(r["out"]); return _exit_code(r)
         print(r["out"]); print(f"local sha256 {sha}", file=sys.stderr)
         return 0 if sha in r["out"] else 1
     if a.get:
         remote, local = a.get
         # wrap at 76: one long line is truncated by TUI width and defeats
         # daemon line-chunking (live wedge on 5KB file)
-        r = bash(f"sha256sum {remote}; base64 -w 76 {remote}")
-        lines = [l.strip() for l in r["out"].splitlines() if l.strip()]
-        sha = lines[0].split()[0]
-        data = base64.b64decode("".join(lines[1:]))
-        Path(local).write_bytes(data)
-        ok = hashlib.sha256(data).hexdigest() == sha
-        print(f"{local} {len(data)} bytes sha256 {'ok' if ok else 'MISMATCH'}")
-        return 0 if ok else 1
+        q = _qpath(remote)
+        r = bash(f"sha256sum {q} && base64 -w 76 {q}")
+        if not r["ok"]:
+            print(r["out"]); return _exit_code(r)
+        try:
+            sha, data = parse_get_output(r["out"])
+        except ValueError as e:
+            print(f"[ds_remote] --get failed: {e}", file=sys.stderr)
+            return 1
+        dest = Path(local)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(data); tmp.replace(dest)  # verified bytes only
+        print(f"{local} {len(data)} bytes sha256 ok")
+        return 0
     if a.bash:
         r = bash(a.bash, timeout_s=a.timeout)
         print(r["out"]); print(f"[{r['secs']}s exit={r['exit']}]", file=sys.stderr)
-        return r["exit"] if isinstance(r["exit"], int) else 1
+        return _exit_code(r)
     if a.poll or a.wait:
         job = a.poll or a.wait
+        if not re.fullmatch(r"[0-9a-f]{8}", job):
+            ap.error(f"invalid job id: {job!r}")
         while True:
             r = bash(f"cd /home/antigravity && if [ -f .ds_jobs/{job}.exit ]; "
                      f"then echo JOB_DONE:$(cat .ds_jobs/{job}.exit); "
                      f"else echo JOB_RUNNING; fi; tail -c 6000 .ds_jobs/{job}.log")
-            done = "JOB_DONE:" in r["out"]
-            if done or a.poll:
-                print(r["out"]); return 0
+            m = re.search(r"JOB_DONE:(\d+)", r["out"])
+            if m or a.poll:
+                print(r["out"])
+                if a.wait and m:
+                    return min(int(m.group(1)), 255)
+                return 0
             time.sleep(20)
     if not a.task:
         if a.reset:  # standalone session reset, no DeepSeek turn
@@ -157,11 +240,11 @@ def main():
         print(r["out"])
         print(f"poll: ds_remote.py --poll {job}   wait: ds_remote.py --wait {job}",
               file=sys.stderr)
-        return 0
+        return 0 if f"JOB_STARTED:{job}" in r["out"] else _exit_code(r) or 1
     r = bash(agent_cmd(a.task, a.model, a.reset))
     print(r["out"])
     print(f"[dispatch {r['secs']}s exit={r['exit']}]", file=sys.stderr)
-    return 0 if r["ok"] else 1
+    return _exit_code(r)
 
 if __name__ == "__main__":
     raise SystemExit(main())
