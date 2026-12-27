@@ -21,19 +21,19 @@ def test_multiline_script():
     out = run_wrapped("echo one\necho two\nx=3; echo $((x+4))")
     assert "DSSTART_testtok123" in out
     assert "one" in out and "two" in out and "7" in out
-    assert "DSEND_testtok123:0" in out
+    assert "DSEND_testtok123:0:" in out
 
 
 def test_exit_status_preserved():
     out = run_wrapped("echo before\nexit 7")
     assert "before" in out
-    assert "DSEND_testtok123:7" in out
+    assert "DSEND_testtok123:7:" in out
 
 
 def test_quotes_and_dollar():
     out = run_wrapped("echo 'a b' \"c $HOME\"; echo 'semi;colon'")
     assert "a b" in out and "semi;colon" in out
-    assert "DSEND_testtok123:0" in out
+    assert "DSEND_testtok123:0:" in out
 
 
 if __name__ == "__main__":

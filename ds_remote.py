@@ -41,9 +41,9 @@ def ensure_daemon():
     log = open(HERE / ".ds_daemon.log", "ab")
     subprocess.Popen([sys.executable, str(HERE / "ds_daemon.py")],
                      stdout=log, stderr=log, start_new_session=True, cwd=HERE)
-    print("[ds_remote] starting daemon (one-time resume ~60-90s)...",
+    print("[ds_remote] starting daemon (one-time resume, live ~360s)...",
           file=sys.stderr)
-    for _ in range(60):
+    for _ in range(180):  # resume measured 320-367s; 60x5s gave false failure
         time.sleep(5)
         try:
             return call({"op": "status"}, timeout=30)
@@ -74,6 +74,10 @@ def main():
     ap.add_argument("--bash", metavar="CMD")
     ap.add_argument("--timeout", type=int, default=1800, help="dispatch timeout seconds (stuck-daemon guard)")
     ap.add_argument("--install", action="store_true")
+    ap.add_argument("--put", nargs=2, metavar=("LOCAL", "REMOTE"),
+                    help="upload file to VM in 2000-char base64 chunks, sha256-verified")
+    ap.add_argument("--get", nargs=2, metavar=("REMOTE", "LOCAL"),
+                    help="download file from VM (base64 via bash), sha256-verified")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--stop-daemon", action="store_true")
     a = ap.parse_args()
@@ -96,10 +100,35 @@ def main():
         for c in cmds:
             r = bash(c)
         print(r["out"]); return 0 if r["ok"] else 1
+    if a.put:
+        local, remote = a.put
+        data = Path(local).read_bytes()
+        b64 = base64.b64encode(data).decode()
+        sha = hashlib.sha256(data).hexdigest()
+        cmds = [f"echo {b64[:2000]} > {remote}.b64"]
+        cmds += [f"echo {b64[i:i+2000]} >> {remote}.b64"
+                 for i in range(2000, len(b64), 2000)]
+        cmds.append(f"base64 -d {remote}.b64 > {remote} && rm {remote}.b64 && sha256sum {remote}")
+        for c in cmds:
+            r = bash(c)
+        print(r["out"]); print(f"local sha256 {sha}", file=sys.stderr)
+        return 0 if sha in r["out"] else 1
+    if a.get:
+        remote, local = a.get
+        # wrap at 76: one long line is truncated by TUI width and defeats
+        # daemon line-chunking (live wedge on 5KB file)
+        r = bash(f"sha256sum {remote}; base64 -w 76 {remote}")
+        lines = [l.strip() for l in r["out"].splitlines() if l.strip()]
+        sha = lines[0].split()[0]
+        data = base64.b64decode("".join(lines[1:]))
+        Path(local).write_bytes(data)
+        ok = hashlib.sha256(data).hexdigest() == sha
+        print(f"{local} {len(data)} bytes sha256 {'ok' if ok else 'MISMATCH'}")
+        return 0 if ok else 1
     if a.bash:
         r = bash(a.bash, timeout_s=a.timeout)
         print(r["out"]); print(f"[{r['secs']}s exit={r['exit']}]", file=sys.stderr)
-        return 0 if r["ok"] else 1
+        return r["exit"] if isinstance(r["exit"], int) else 1
     if a.poll or a.wait:
         job = a.poll or a.wait
         while True:

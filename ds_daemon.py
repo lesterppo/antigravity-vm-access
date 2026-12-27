@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 SOCK = HERE / ".ds_daemon.sock"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]|\r")
 TITLE_SEARCH = os.environ.get("DS_CONV_TITLE", "")  # substring of your remote conversation title; empty = most recent
+CONV_ID = os.environ.get("DS_CONV_ID", "")  # exact remote conversation id with a running environment; skips /resume picker
 
 
 def wrap_command(cmd, tok):
@@ -36,8 +37,16 @@ def wrap_command(cmd, tok):
     not as one giant line.
     """
     b64 = base64.b64encode(cmd.encode()).decode()
-    return (f"echo DSSTART_{tok}; {{ echo {b64} | base64 -d | bash; }}; "
-            f"echo DSEND_{tok}:$?")
+    # Redirect to a VM file and print only the first CHUNK lines: the TUI
+    # collapses long output ("<output +172 lines>"), silently losing most
+    # of it (live: seq 1 200 -> ~28 lines). Session.run fetches the rest
+    # in CHUNK-line ranges when DSLINES reports more.
+    return (f"echo DSSTART_{tok}; {{ echo {b64} | base64 -d | bash; }} "
+            f"> /tmp/ds_{tok}.out 2>&1; ec=$?; echo DSPAYLOAD_$((40+2)); "
+            f"head -n {CHUNK} /tmp/ds_{tok}.out; "
+            f"echo DSEND_{tok}:$ec:$(wc -l < /tmp/ds_{tok}.out)")
+
+CHUNK = 25
 
 class Session:
     def __init__(self):
@@ -46,12 +55,17 @@ class Session:
         self.started = time.time()
         pid, fd = pty.fork()
         if pid == 0:
-            os.chdir(HERE); os.environ["TERM"] = "xterm-256color"
-            os.execv(os.path.expanduser("~/.local/bin/agy"),
-                     ["agy", "--remote-agent", "--model", "gemini-helium-low"])
+            os.chdir(os.path.expanduser("~")); os.environ["TERM"] = "xterm-256color"
+            argv = ["agy", "--remote-agent", "--model", "gemini-helium-low"]
+            if CONV_ID:
+                argv += ["--conversation", CONV_ID]
+            os.execv(os.path.expanduser("~/.local/bin/agy"), argv)
         self.pid, self.fd = pid, fd
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 220, 0, 0))
         self._drain(4, 90)
+        if CONV_ID:
+            self._drain(8, 300)  # loading existing conversation/environment
+            return
         os.write(fd, b"/resume\r"); self._drain(5, 120)
         if TITLE_SEARCH:
             os.write(fd, TITLE_SEARCH.encode()); self._drain(3, 60)
@@ -78,8 +92,27 @@ class Session:
         return out
 
     def run(self, cmd, timeout_s=1800):
-        """Run one bash-mode command; return (exit, clean_output, secs)."""
+        """Run one bash-mode command; return (exit, clean_output, secs).
+
+        Output beyond CHUNK lines is fetched from the VM output file in
+        CHUNK-line ranges (TUI collapses long output). Timeout returns
+        exit 124 with a clear marker instead of None/garbage."""
         with self.lock:
+            code, out, secs, tok, total = self._run_locked(cmd, timeout_s)
+            if code is None:
+                return 124, out or f"[ds_daemon timeout after {timeout_s}s]", secs
+            if total and total > CHUNK:
+                parts = [out]
+                for lo in range(CHUNK + 1, total + 1, CHUNK):
+                    hi = min(lo + CHUNK - 1, total)
+                    _, chunk, csecs, _, _ = self._run_locked(
+                        f"sed -n '{lo},{hi}p' /tmp/ds_{tok}.out", 300)
+                    parts.append(chunk); secs = round(secs + csecs, 1)
+                out = "\n".join(p for p in parts if p)
+            return code, out, secs
+
+    def _run_locked(self, cmd, timeout_s=1800):
+        if True:
             tok = uuid.uuid4().hex[:12]
             wrapped = wrap_command(cmd, tok)
             t0 = time.time()
@@ -89,8 +122,8 @@ class Session:
             for j in range(0, len(data), 1000):
                 os.write(self.fd, data[j:j+1000]); time.sleep(0.02)
             os.write(self.fd, b"\r")
-            buf, end_re = "", re.compile(rf"DSEND_{tok}:(\d+)")
-            exit_code = None
+            buf, end_re = "", re.compile(rf"DSEND_{tok}:(\d+):(\d+)")
+            exit_code = None; total_lines = None
             while time.time() - t0 < timeout_s:
                 s = self._read_some(0.2)
                 if s:
@@ -100,7 +133,7 @@ class Session:
                     # so a digit match is the real completion marker; but
                     # require the START marker output first to be safe.
                     if m and f"DSSTART_{tok}" in buf[:m.start()]:
-                        exit_code = int(m.group(1)); break
+                        exit_code = int(m.group(1)); total_lines = int(m.group(2)); break
             self._drain(0.5, 8)  # let UI settle back to prompt
             self.dispatches += 1
             # extract between last START marker line and END marker
@@ -108,13 +141,17 @@ class Session:
             body = buf[start:] if start >= 0 else buf
             body = body.split("\n", 1)[-1]
             body = end_re.split(body)[0]
-            lines = [l.rstrip() for l in body.splitlines()
+            if "DSPAYLOAD_42" in body:
+                body = body.rsplit("DSPAYLOAD_42", 1)[-1]
+            lines = [l.replace("\b", "").rstrip() for l in body.splitlines()
                      if l.strip() and not any(c in l for c in "⣾⣽⣻⢿⡿⣟⣯⣷")
                      and "Generating" not in l and "Loading" not in l
                      and "Working" not in l and "esc to" not in l
                      and "Auto is now" not in l and "Shift+Tab" not in l
-                     and "for shortcuts" not in l and set(l.strip()) != {"─"}]
-            return exit_code, "\n".join(lines).strip(), round(time.time() - t0, 1)
+                     and "for shortcuts" not in l and set(l.strip()) != {"─"}
+                     and "<output +" not in l and "DSEND_" not in l
+                     and l.strip() not in (">", "●", "rating")]
+            return exit_code, "\n".join(lines).strip(), round(time.time() - t0, 1), tok, total_lines
 
     def close(self):
         try:
@@ -124,6 +161,14 @@ class Session:
             pass
 
 def main():
+    # Single-instance guard held for process life: Session() init takes
+    # minutes, and a second daemon spawned meanwhile used to crash with
+    # Address-already-in-use at bind (after its own full resume).
+    lock_fd = os.open(HERE / ".ds_daemon.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("daemon already running; exiting"); return 0
     if SOCK.exists():
         try:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

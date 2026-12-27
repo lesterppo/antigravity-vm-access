@@ -77,3 +77,11 @@ the files) — do not relay unverified claims.
 - `mobile.html` + `android/` — phone chat / WebView app; bridge needs LAN/Tailscale + token.
 - `.agents/` — optional Antigravity skill + environment probe hook.
 - `tests/test_ds_agent.py` — offline mock test, no key needed.
+
+## Deep-test fixes 2026-12-27 (Lane B arxiv-lab run)
+- `DS_CONV_ID=<id>` resumes exact conversation with running environment; /resume most-recent can pick one with no environment -> "send a message first to run bash commands" (sending = model activation, never do it). Daemon cwd is ~ (trusted workspace).
+- Daemon resume measured 315-367s; ensure_daemon waits 900s. Single-instance flock held for process life (second daemon exits cleanly, no bind traceback).
+- Long output: TUI collapses >~25 lines ("<output +N lines>") and eats first line per dispatch. wrap_command redirects to /tmp/ds_<tok>.out, prints computed sentinel DSPAYLOAD_42 + first 25 lines; daemon fetches rest in 25-line ranges. Live: seq 1 200 -> 200/200 lines (~86s).
+- Client exit code = remote exit code (was flattened to 1). Timeout returns 124.
+- `--put LOCAL REMOTE` / `--get REMOTE LOCAL`: chunked base64 transfer, sha256-verified. Single typed lines >~5KB take minutes; always chunk.
+- Gemini Task VM direct agy login: usage works, cloud project listing denied ("cloud conversations are not enabled for this user") — entitlement is client-bound; Muse relay is the route.
