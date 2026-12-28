@@ -53,10 +53,24 @@ def test_sentinel_collision_and_extraction():
         "line1\n\nWorking on it\nDSPAYLOAD_42\nlast"
 
 
+def test_raw_upload_chunk():
+    # Raw mode: no base64 wrap, chunk lands verbatim, exit preserved;
+    # unsafe charset rejected (2026-12-28 put throughput fix).
+    wrapped = wrap_command("echo aGVsbG8= >> /tmp/rawtest.b64", "testtok123",
+                           raw=True)
+    assert "aGVsbG8=" in wrapped and "base64 -d | bash" not in wrapped
+    try:
+        wrap_command("echo $(id)", "testtok123", raw=True)
+        raise AssertionError("raw charset not enforced")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     test_multiline_script()
     test_exit_status_preserved()
     test_quotes_and_dollar()
     test_no_trailing_newline_counted()
     test_sentinel_collision_and_extraction()
-    print("5/5 wrap tests pass")
+    test_raw_upload_chunk()
+    print("6/6 wrap tests pass")

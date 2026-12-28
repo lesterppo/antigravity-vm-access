@@ -76,9 +76,10 @@ def ensure_daemon():
             continue
     raise SystemExit("daemon did not come up; see .ds_daemon.log")
 
-def bash(cmd, timeout_s=1800):
+def bash(cmd, timeout_s=1800, raw=False):
     ensure_daemon()
-    r = call({"cmd": cmd, "timeout_s": timeout_s}, timeout=timeout_s + 120)
+    r = call({"cmd": cmd, "timeout_s": timeout_s, "raw": raw},
+             timeout=timeout_s + 120)
     return r
 
 def agent_cmd(task, model, reset=False):
@@ -122,9 +123,13 @@ def _upload_chunks(data, remote):
     b64 = base64.b64encode(data).decode()
     q = _qpath(remote)
     parent = _qpath(str(Path(remote).parent))
-    cmds = [f"mkdir -p {parent} && echo {b64[:2000]} > {q}.b64"]
-    cmds += [f"echo {b64[i:i+2000]} >> {q}.b64"
-             for i in range(2000, len(b64), 2000)]
+    # Raw (unwrapped) 4000-char chunks: the typed channel runs at
+    # ~100 chars/s, so --put is practical only for small files
+    # (measured 2026-12-28: 4KB in 108s wrapped/2000-char). For
+    # anything larger use ds_transfer.py (Drive) instead.
+    cmds = [f"mkdir -p {parent} && echo {b64[:4000]} > {q}.b64"]
+    cmds += [f"echo {b64[i:i+4000]} >> {q}.b64"
+             for i in range(4000, len(b64), 4000)]
     cmds.append(f"base64 -d {q}.b64 > {q} && rm -f {q}.b64 && sha256sum {q}")
     return cmds
 
@@ -141,7 +146,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=1800, help="dispatch timeout seconds (stuck-daemon guard)")
     ap.add_argument("--install", action="store_true")
     ap.add_argument("--put", nargs=2, metavar=("LOCAL", "REMOTE"),
-                    help="upload file to VM in 2000-char base64 chunks, sha256-verified")
+                    help="upload small file to VM in raw 4000-char base64 chunks, sha256-verified (large files: ds_transfer.py)")
     ap.add_argument("--get", nargs=2, metavar=("REMOTE", "LOCAL"),
                     help="download file from VM (base64 via bash), sha256-verified")
     ap.add_argument("--status", action="store_true")
@@ -157,16 +162,16 @@ def main():
     if a.install:
         data = (HERE / "ds_agent.py").read_bytes()
         b64 = base64.b64encode(data).decode()
-        cmds = [f"cd /home/antigravity && echo {b64[:2000]} > ds_agent.py.b64"]
-        cmds += [f"echo {b64[i:i+2000]} >> ds_agent.py.b64"
-                 for i in range(2000, len(b64), 2000)]
+        cmds = [f"cd /home/antigravity && echo {b64[:4000]} > ds_agent.py.b64"]
+        cmds += [f"echo {b64[i:i+4000]} >> ds_agent.py.b64"
+                 for i in range(4000, len(b64), 4000)]
         cmds.append("base64 -d ds_agent.py.b64 > ds_agent.py && "
                     "rm -f ds_agent.py.b64 && sha256sum ds_agent.py && "
                     "python3 ds_agent.py --probe")
         sha = hashlib.sha256(data).hexdigest()
         print("local sha256", sha, file=sys.stderr)
         for c in cmds:
-            r = bash(c)
+            r = bash(c, raw=True)
             if not r["ok"]:
                 print(r["out"]); return _exit_code(r)
         print(r["out"])
@@ -178,8 +183,12 @@ def main():
         local, remote = a.put
         data = Path(local).read_bytes()
         sha = hashlib.sha256(data).hexdigest()
+        if len(data) > 16384:
+            print(f"[ds_remote] warning: --put of {len(data)} bytes over the "
+                  f"typed channel takes ~{len(data) // 60}s; ds_transfer.py "
+                  f"(Drive) is the bulk route", file=sys.stderr)
         for c in _upload_chunks(data, remote):
-            r = bash(c)
+            r = bash(c, raw=True)
             if not r["ok"]:
                 print(r["out"]); return _exit_code(r)
         print(r["out"]); print(f"local sha256 {sha}", file=sys.stderr)

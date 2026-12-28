@@ -93,3 +93,17 @@ the files) — do not relay unverified claims.
 - `ds_transfer.py`: unique staging payload, missing remote fails fast (previously returned a stale payload silently), sha256 verified in-VM before install/extract (previously after), tar extraction uses the data filter, Drive-copy trash failures warn.
 - Env-less conversation (`send a message first...`) now fails fast with exit 69 instead of burning the full dispatch timeout (live 2026-12-28: 248s timeout before the fix).
 - Daemon: socket chmod 600, handler errors return JSON instead of hanging the client, agy resolved via AGY_BIN/PATH fallback with a clear startup error, client fails fast if the daemon dies during resume and warns when DS_CONV_ID/TITLE would not retarget a running daemon. Exec bits restored on ds_daemon.py/ds_remote.py (lost via API writes), ds_transfer.py executable, .ds_daemon.lock gitignored.
+
+## Cross-reference: arxiv-lab Lane B
+
+Driver tooling for arxiv-lab's agent-track Lane B (Muse agent +
+Antigravity remote VM direct, no model) and variant B2 (DeepSeek
+in-VM). Protocol of record: `lesterppo/arxiv-lab`
+`workflow/AGENT-TRACK-LANES.md` + `workflow/ANTIGRAVITY-VM.md`;
+setup summary in this repo's README ("arxiv-lab Lane B"). Lane B
+rules that bind here: bash-mode dispatch only (never a Gemini chat
+message), batch one script per dispatch, sha256-verify every fetch,
+byte-identical results.json before landing. Transfer routes:
+--put/--get small files only (typed channel ~100 chars/s, raw
+4000-char chunks since 2026-12-28; 4KB put 91s), ds_transfer.py
+Drive route for bulk (needs DS_TRANSFER_FOLDER + VM gdrive login).

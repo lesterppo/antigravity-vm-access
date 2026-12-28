@@ -137,6 +137,37 @@ Read [AGENTS.md](AGENTS.md) — commands, invariants, pitfalls, and the exact
 setup contract. The `.agents/` folder (skill + environment hook) can be
 attached to an Antigravity Remote project so new environments auto-probe.
 
+## arxiv-lab Lane B (Muse agent + Antigravity remote VM)
+
+This repo is the driver tooling for **Lane B** of the daily arXiv
+agent-track protocol in
+[lesterppo/arxiv-lab](https://github.com/lesterppo/arxiv-lab)
+(`workflow/AGENT-TRACK-LANES.md`, `workflow/ANTIGRAVITY-VM.md`): a
+driver agent authors a preregistered paper test locally, executes it
+in the Antigravity remote VM, fetches results hash-verified, re-runs
+locally, and lands the session. Lane B direct uses **no model at
+all** — `--bash` dispatch only, zero Gemini quota, zero DeepSeek
+tokens; variant B2 lets DeepSeek implement inside the VM.
+
+Setup for that lane, in order:
+
+1. Steps 1–2 above (agy signed in, remote conversation with a running
+   environment). Network secret (step 3) only needed for B2.
+2. `export DS_CONV_TITLE="<title substring>"` (or `DS_CONV_ID`).
+   Never send a Gemini chat message to wake an environment — if bash
+   mode refuses (exit 69), pick a conversation whose environment is
+   already running.
+3. Warm up once: `python3 ds_remote.py --status` (one-time resume
+   ~85s typical, up to ~6 min; later dispatches ~11s). Batch each
+   VM step into ONE `--bash` script.
+4. Move files: `--put`/`--get` for small files (typed channel
+   ~100 chars/s; 4KB put measured 91s), `ds_transfer.py` (Drive)
+   for bulk. Verify sha256 on every fetch; `results.json` must be
+   byte-identical VM vs local re-run before landing.
+5. Follow the arxiv-lab lane protocol for screening, preregistration,
+   verdict scale, and landing (individual `gh-ai file-write` pushes,
+   blob-sha verification, never wholesale sync).
+
 ## Verified behaviour
 
 Live-tested end-to-end (2026-12-24): probe HTTP 200 via placeholder swap;

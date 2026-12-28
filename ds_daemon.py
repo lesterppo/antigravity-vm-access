@@ -38,7 +38,10 @@ def payload_sentinel(tok):
     return f"DSPAYLOAD_{n}", n
 
 
-def wrap_command(cmd, tok):
+RAW_OK = re.compile(r"^[A-Za-z0-9 +/=_\.\-'\">&;~$]+$")
+
+
+def wrap_command(cmd, tok, raw=False):
     """Single-line terminal-safe wrapper for a bash command.
 
     The command is base64-encoded and decoded in the VM, so multiline
@@ -48,7 +51,7 @@ def wrap_command(cmd, tok):
     is a bash syntax error, hanging the dispatch until timeout.
     Pipeline exit status is the decoded script's exit status.
     Note the typed line still has a practical length limit: upload
-    large payloads in ~2000-char base64 chunks (as --install does),
+    large payloads in raw 4000-char base64 chunks (as --put does),
     not as one giant line.
 
     Output is redirected to a VM file and only the first CHUNK lines
@@ -60,9 +63,18 @@ def wrap_command(cmd, tok):
     The VM output file is removed here when it fits in one chunk, and
     by Session.run after the last chunk fetch otherwise.
     """
-    b64 = base64.b64encode(cmd.encode()).decode()
     _, n = payload_sentinel(tok)
-    return (f"echo DSSTART_{tok}; {{ echo {b64} | base64 -d | bash; }} "
+    if raw:
+        # Caller guarantees a single-line terminal-safe command (upload
+        # chunks: echo <base64> >> path). Skipping the base64 wrap saves
+        # 33% of typed characters on the ~100 chars/s typed channel.
+        if not RAW_OK.match(cmd):
+            raise ValueError("raw command outside safe charset")
+        inner = cmd
+    else:
+        b64 = base64.b64encode(cmd.encode()).decode()
+        inner = f"echo {b64} | base64 -d | bash"
+    return (f"echo DSSTART_{tok}; {{ {inner}; }} "
             f"> /tmp/ds_{tok}.out 2>&1; ec=$?; echo DSPAYLOAD_$(({n - 1}+1)); "
             f"head -n {CHUNK} /tmp/ds_{tok}.out; "
             f"n=$(awk 'END{{print NR}}' /tmp/ds_{tok}.out); "
@@ -154,17 +166,17 @@ class Session:
                 break
         return out
 
-    def run(self, cmd, timeout_s=1800):
+    def run(self, cmd, timeout_s=1800, raw=False):
         """Run one bash-mode command; return (exit, clean_output, secs).
 
         Output beyond CHUNK lines is fetched from the VM output file in
         CHUNK-line ranges (TUI collapses long output). Timeout returns
         exit 124 with a clear marker instead of None/garbage."""
         with self.lock:
-            code, out, secs, tok, total = self._run_locked(cmd, timeout_s)
+            code, out, secs, tok, total = self._run_locked(cmd, timeout_s, raw)
             if code == 70:  # terminal closed before start: safe to retry
                 time.sleep(5)
-                code, out, secs2, tok, total = self._run_locked(cmd, timeout_s)
+                code, out, secs2, tok, total = self._run_locked(cmd, timeout_s, raw)
                 secs = round(secs + secs2, 1)
             if code is None:
                 marker = f"[ds_daemon timeout after {timeout_s}s]"
@@ -190,9 +202,9 @@ class Session:
                 out = "\n".join(parts)
             return code, out, secs
 
-    def _run_locked(self, cmd, timeout_s=1800):
+    def _run_locked(self, cmd, timeout_s=1800, raw=False):
         tok = uuid.uuid4().hex[:12]
-        wrapped = wrap_command(cmd, tok)
+        wrapped = wrap_command(cmd, tok, raw=raw)
         t0 = time.time()
         os.write(self.fd, b"!"); time.sleep(0.25)
         self._drain(0.25, 5)
@@ -281,7 +293,8 @@ def main():
             elif req.get("cmd"):
                 try:
                     code, out, secs = sess.run(req["cmd"],
-                                               int(req.get("timeout_s", 1800)))
+                                               int(req.get("timeout_s", 1800)),
+                                               raw=bool(req.get("raw")))
                     resp = {"ok": code == 0, "exit": code, "out": out, "secs": secs}
                 except Exception as e:  # never leave the client hanging
                     resp = {"ok": False, "exit": 1, "secs": 0,
